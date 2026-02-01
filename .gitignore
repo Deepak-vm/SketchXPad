@@ -85,4 +85,35 @@ prisma/.env
 package-lock.json
 yarn.lock
 
+# Kubernetes secrets
 infrastructure/k8s/secrets.yaml
+
+# Terraform
+**/.terraform/*
+*.tfstate
+*.tfstate.*
+*.tfstate.backup
+crash.log
+crash.*.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+.terraformrc
+terraform.rc
+# Keep .tfvars.example files but ignore actual .tfvars
+*.tfvars
+!*.tfvars.example
+
+# AWS credentials
+*.pem
+*.key
+.aws/
+
+# Docker
+*.dockerignore
+
+# Sensitive configuration files
+config/secrets.json
+config/production.json
+secrets/
