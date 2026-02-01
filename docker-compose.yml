@@ -3,10 +3,13 @@ version: '3.8'
 services:
   redis:
     image: redis:7-alpine
+    container_name: sxp-redis
     ports:
       - "6379:6379"
 
   http-backend:
+    image: vdeepak18/sketchxpad-http:latest
+    container_name: sxp-http
     build:
       context: .
       dockerfile: apps/http-backend/Dockerfile
@@ -20,6 +23,8 @@ services:
       - redis
   
   ws-backend:
+    image: vdeepak18/sketchxpad-ws:latest
+    container_name: sxp-ws
     build:
       context: .
       dockerfile: apps/ws-backend/Dockerfile
@@ -33,6 +38,8 @@ services:
       - redis
 
   frontend:
+    image: vdeepak18/sketchxpad-frontend:latest
+    container_name: sxp-ui
     build:
       context: .
       dockerfile: apps/sketchxpad-frontend/Dockerfile
@@ -41,5 +48,3 @@ services:
     depends_on:
       - http-backend
       - ws-backend
-
-
