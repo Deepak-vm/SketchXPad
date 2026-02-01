@@ -1,8 +1,15 @@
 import { WebSocketServer } from 'ws';
 import { createServer as createHttpServer } from 'http';
 import jwt from 'jsonwebtoken';
+import Redis from 'ioredis';
 
 const PORT = Number(process.env.PORT) || 8080;
+const REDIS_URL = process.env.REDIS_URL || 'redis://localhost:6379';
+
+// Create Redis clients - one for publishing, one for subscribing
+const redisPublisher = new Redis(REDIS_URL);
+const redisSubscriber = new Redis(REDIS_URL);
+
 const httpServer = createHttpServer();
 
 httpServer.on('error', (err: any) => {
@@ -11,15 +18,20 @@ httpServer.on('error', (err: any) => {
         console.error(`Port ${PORT} already in use.`);
     }
 });
+
 httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`WebSocket server is running on port ${PORT}`);
 });
+
 process.on('SIGINT', () => {
     console.log('Shutting down ws-backend');
-    try { wss.close(); } catch {}
-    try { httpServer.close(); } catch {}
+    try { wss.close(); } catch { }
+    try { httpServer.close(); } catch { }
+    try { redisPublisher.quit(); } catch { }
+    try { redisSubscriber.quit(); } catch { }
     process.exit(0);
 });
+
 process.on('SIGTERM', () => process.emit('SIGINT'));
 
 
@@ -36,6 +48,113 @@ interface User {
 }
 
 const users: User[] = [];
+
+// Subscribe to Redis channels
+redisSubscriber.on('message', (channel, message) => {
+    try {
+        const data = JSON.parse(message);
+
+        // Handle different message types from Redis
+        if (channel === 'drawing:shapes') {
+            broadcastShapeFromRedis(data);
+        } else if (channel === 'drawing:clear') {
+            broadcastClearFromRedis(data);
+        } else if (channel === 'drawing:chat') {
+            broadcastChatFromRedis(data);
+        } else if (channel === 'drawing:participants') {
+            broadcastParticipantUpdateFromRedis(data);
+        }
+    } catch (error) {
+        console.error('Error processing Redis message:', error);
+    }
+});
+
+// Subscribe to channels
+redisSubscriber.subscribe('drawing:shapes', 'drawing:clear', 'drawing:chat', 'drawing:participants');
+
+console.log('Redis Pub/Sub initialized');
+
+// Broadcast shape received from Redis to local WebSocket clients
+function broadcastShapeFromRedis(data: any) {
+    const { roomId, shape, action, userId, timestamp } = data;
+
+    const usersInRoom = users.filter(user => user.rooms.includes(roomId));
+
+    usersInRoom.forEach(user => {
+        try {
+            user.ws.send(JSON.stringify({
+                type: "shape",
+                action: action,
+                shape: shape,
+                roomId,
+                userId,
+                timestamp
+            }));
+        } catch (error) {
+            console.error(`Failed to send shape to user ${user.userId}:`, error);
+        }
+    });
+}
+
+// Broadcast clear received from Redis to local WebSocket clients
+function broadcastClearFromRedis(data: any) {
+    const { roomId, userId, timestamp } = data;
+
+    const usersInRoom = users.filter(user => user.rooms.includes(roomId));
+
+    usersInRoom.forEach(user => {
+        try {
+            user.ws.send(JSON.stringify({
+                type: "clear",
+                roomId,
+                userId,
+                timestamp
+            }));
+        } catch (error) {
+            console.error(`Failed to send clear to user ${user.userId}:`, error);
+        }
+    });
+}
+
+// Broadcast chat received from Redis to local WebSocket clients
+function broadcastChatFromRedis(data: any) {
+    const { roomId, message, userId } = data;
+
+    const usersInRoom = users.filter(user => user.rooms.includes(roomId));
+
+    usersInRoom.forEach(user => {
+        try {
+            user.ws.send(JSON.stringify({
+                type: "chat",
+                message: message,
+                roomId,
+                userId
+            }));
+        } catch (error) {
+            console.error(`Failed to send chat to user ${user.userId}:`, error);
+        }
+    });
+}
+
+// Broadcast participant update from Redis to local WebSocket clients
+function broadcastParticipantUpdateFromRedis(data: any) {
+    const { roomId, participantCount, participants } = data;
+
+    const usersInRoom = users.filter(user => user.rooms.includes(roomId));
+
+    usersInRoom.forEach(user => {
+        try {
+            user.ws.send(JSON.stringify({
+                type: "participantUpdate",
+                roomId,
+                participantCount,
+                participants
+            }));
+        } catch (error) {
+            console.error(`Failed to send participant update to user ${user.userId}:`, error);
+        }
+    });
+}
 
 function checkUser(token: string | null): string | null {
     if (!token) {
@@ -104,27 +223,21 @@ wss.on('connection', function connection(ws, req) {
                     }
                     console.log(`User ${user.userId} joined room: ${roomId}. User rooms: [${user.rooms.join(', ')}]`);
 
-                    // Broadcast participant count update to all users in the room
+                    // Get all users in room across ALL instances via Redis
                     const usersInRoom = users.filter(u => u.rooms.includes(roomIdString));
                     const participantCount = usersInRoom.length;
 
-                    usersInRoom.forEach(roomUser => {
-                        try {
-                            roomUser.ws.send(JSON.stringify({
-                                type: "participantUpdate",
-                                roomId: roomIdString,
-                                participantCount: participantCount,
-                                participants: usersInRoom.map(u => ({
-                                    userId: u.userId,
-                                    connectionId: u.connectionId
-                                }))
-                            }));
-                        } catch (error) {
-                            console.error(`Failed to send participant update to user ${roomUser.userId}:`, error);
-                        }
-                    });
+                    // Publish participant update to Redis
+                    await redisPublisher.publish('drawing:participants', JSON.stringify({
+                        roomId: roomIdString,
+                        participantCount,
+                        participants: usersInRoom.map(u => ({
+                            userId: u.userId,
+                            connectionId: u.connectionId
+                        }))
+                    }));
 
-                    console.log(`Broadcasted participant count (${participantCount}) to room ${roomIdString}`);
+                    console.log(`Published participant count (${participantCount}) to Redis for room ${roomIdString}`);
                 } else {
                     console.log(`Invalid joinRoom message: missing roomId/room`);
                 }
@@ -139,29 +252,23 @@ wss.on('connection', function connection(ws, req) {
                 const roomId = parsedData.roomId || parsedData.room;
                 const roomIdString = String(roomId);
                 user.rooms = user.rooms.filter(x => x !== roomIdString);
+
                 console.log(`User ${user.userId} left room: ${roomId}. User rooms: [${user.rooms.join(', ')}]`);
 
-                // Broadcast participant count update to remaining users in the room
+                // Get remaining users and publish participant update
                 const usersInRoom = users.filter(u => u.rooms.includes(roomIdString));
                 const participantCount = usersInRoom.length;
 
-                usersInRoom.forEach(roomUser => {
-                    try {
-                        roomUser.ws.send(JSON.stringify({
-                            type: "participantUpdate",
-                            roomId: roomIdString,
-                            participantCount: participantCount,
-                            participants: usersInRoom.map(u => ({
-                                userId: u.userId,
-                                connectionId: u.connectionId
-                            }))
-                        }));
-                    } catch (error) {
-                        console.error(`Failed to send participant update to user ${roomUser.userId}:`, error);
-                    }
-                });
+                await redisPublisher.publish('drawing:participants', JSON.stringify({
+                    roomId: roomIdString,
+                    participantCount,
+                    participants: usersInRoom.map(u => ({
+                        userId: u.userId,
+                        connectionId: u.connectionId
+                    }))
+                }));
 
-                console.log(`Broadcasted participant count (${participantCount}) to room ${roomIdString} after user left`);
+                console.log(`Published participant count (${participantCount}) to Redis after user left room ${roomIdString}`);
             }
         }
 
@@ -185,31 +292,16 @@ wss.on('connection', function connection(ws, req) {
                 return;
             }
 
-            // Find users in the same room (excluding the sender by WebSocket instance)
-            const allUsersInRoom = users.filter(user => user.rooms.includes(roomId));
-            const usersInRoom = users.filter(user =>
-                user.rooms.includes(roomId) && user.ws !== ws
-            );
+            // Publish to Redis instead of broadcasting locally
+            await redisPublisher.publish('drawing:shapes', JSON.stringify({
+                roomId,
+                shape,
+                action,
+                userId,
+                timestamp: parsedData.timestamp
+            }));
 
-            console.log(`Total users in room ${roomId}: ${allUsersInRoom.length} [${allUsersInRoom.map(u => `${u.userId}(${u.connectionId})`).join(', ')}]`);
-            console.log(`Broadcasting shape to users in room ${roomId}: ${usersInRoom.length} users [${usersInRoom.map(u => `${u.userId}(${u.connectionId})`).join(', ')}]`);
-
-            // Broadcast shape to all other users in the room
-            usersInRoom.forEach(user => {
-                try {
-                    user.ws.send(JSON.stringify({
-                        type: "shape",
-                        action: action,
-                        shape: shape,
-                        roomId,
-                        userId,
-                        timestamp: parsedData.timestamp
-                    }));
-                    console.log(`Shape broadcasted to user ${user.userId}(${user.connectionId})`);
-                } catch (error) {
-                    console.error(`Failed to send shape to user ${user.userId}(${user.connectionId}):`, error);
-                }
-            });
+            console.log(`Published shape to Redis for room ${roomId}`);
         }
 
         if (parsedData.type === "clear") {
@@ -230,26 +322,14 @@ wss.on('connection', function connection(ws, req) {
                 return;
             }
 
-            // Find users in the same room (excluding the sender by WebSocket instance)
-            const usersInRoom = users.filter(user =>
-                user.rooms.includes(roomId) && user.ws !== ws
-            );
-            console.log(`Broadcasting clear to users in room ${roomId}: ${usersInRoom.map(u => `${u.userId}(${u.connectionId})`).join(', ')}`);
+            // Publish to Redis instead of broadcasting locally
+            await redisPublisher.publish('drawing:clear', JSON.stringify({
+                roomId,
+                userId,
+                timestamp: parsedData.timestamp
+            }));
 
-            // Broadcast clear to all other users in the room
-            usersInRoom.forEach(user => {
-                try {
-                    user.ws.send(JSON.stringify({
-                        type: "clear",
-                        roomId,
-                        userId,
-                        timestamp: parsedData.timestamp
-                    }));
-                    console.log(`Clear broadcasted to user ${user.userId}(${user.connectionId})`);
-                } catch (error) {
-                    console.error(`Failed to send clear to user ${user.userId}(${user.connectionId}):`, error);
-                }
-            });
+            console.log(`Published clear to Redis for room ${roomId}`);
         }
 
         if (parsedData.type === "chat") {
@@ -264,69 +344,49 @@ wss.on('connection', function connection(ws, req) {
             }
 
             console.log(`Chat message from user ${userId} in room ${roomId}: "${message}"`);
-            console.log(`All users and their rooms:`, users.map(u => `${u.userId}(${u.connectionId}): [${u.rooms.join(', ')}]`));
 
-            // Check if the current user is in the room
             if (!currentUser.rooms.includes(roomId)) {
                 console.log(`User ${userId} is not in room ${roomId}. User rooms: [${currentUser.rooms.join(', ')}]`);
                 return;
             }
 
-            // Find users in the same room
-            const usersInRoom = users.filter(user => user.rooms.includes(roomId));
-            console.log(`Users in room ${roomId}: ${usersInRoom.map(u => `${u.userId}(${u.connectionId})`).join(', ')}`);
+            // Publish to Redis instead of broadcasting locally
+            await redisPublisher.publish('drawing:chat', JSON.stringify({
+                roomId,
+                message,
+                userId
+            }));
 
-            // Send message to all users in the room
-            usersInRoom.forEach(user => {
-                try {
-                    user.ws.send(JSON.stringify({
-                        type: "chat",
-                        message: message,
-                        roomId,
-                        userId
-                    }));
-                    console.log(`Message sent to user ${user.userId}(${user.connectionId})`);
-                } catch (error) {
-                    console.error(`Failed to send message to user ${user.userId}(${user.connectionId}):`, error);
-                }
-            });
+            console.log(`Published chat to Redis for room ${roomId}`);
         }
     });
 
-    ws.on('close', function close() {
+    ws.on('close', async function close() {
         const userIndex = users.findIndex(x => x.ws === ws);
         if (userIndex !== -1) {
             const user = users[userIndex];
             if (user) {
                 console.log(`User ${user.userId}(${user.connectionId}) disconnected. Total users: ${users.length - 1}`);
 
-                // Broadcast participant count update to all rooms the user was in
-                const userRooms = [...user.rooms]; // Copy rooms before removing user
-                users.splice(userIndex, 1); // Remove user from users array
+                const userRooms = [...user.rooms];
+                users.splice(userIndex, 1);
 
-                // Update participant count for each room the user was in
-                userRooms.forEach(roomId => {
+                // Update participant count for each room
+                for (const roomId of userRooms) {
                     const usersInRoom = users.filter(u => u.rooms.includes(roomId));
                     const participantCount = usersInRoom.length;
 
-                    usersInRoom.forEach(roomUser => {
-                        try {
-                            roomUser.ws.send(JSON.stringify({
-                                type: "participantUpdate",
-                                roomId: roomId,
-                                participantCount: participantCount,
-                                participants: usersInRoom.map(u => ({
-                                    userId: u.userId,
-                                    connectionId: u.connectionId
-                                }))
-                            }));
-                        } catch (error) {
-                            console.error(`Failed to send participant update to user ${roomUser.userId}:`, error);
-                        }
-                    });
+                    await redisPublisher.publish('drawing:participants', JSON.stringify({
+                        roomId,
+                        participantCount,
+                        participants: usersInRoom.map(u => ({
+                            userId: u.userId,
+                            connectionId: u.connectionId
+                        }))
+                    }));
 
-                    console.log(`Broadcasted participant count (${participantCount}) to room ${roomId} after user disconnected`);
-                });
+                    console.log(`Published participant count (${participantCount}) to Redis after user disconnected from room ${roomId}`);
+                }
             } else {
                 users.splice(userIndex, 1);
             }

@@ -16,6 +16,7 @@
     "@repo/backend-common": "workspace:*",
     "@repo/db": "workspace:*",
     "dotenv": "^17.2.1",
+    "ioredis": "^5.3.2",
     "jsonwebtoken": "^9.0.2",
     "ws": "^8.14.2"
   },
